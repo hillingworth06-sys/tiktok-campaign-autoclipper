@@ -120,7 +120,7 @@ with gr.Blocks(css=CSS, title="AutoClipper") as demo:
     btn = gr.Button("Make my edit", variant="primary", size="lg")
     status = gr.Markdown()
     video = gr.Video(label="Your edit (press and hold to save)")
-    caption = gr.Textbox(label="Caption to paste into TikTok", lines=3, show_copy_button=True)
+    caption = gr.Textbox(label="Caption to paste into TikTok", lines=3)
     btn.click(make_edit, [files, overlay, hook, tag3, tag4, variation], [video, status, caption])
 
 if __name__ == "__main__":
