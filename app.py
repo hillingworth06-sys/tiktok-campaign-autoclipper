@@ -1,94 +1,127 @@
-import gradio as gr
-import subprocess
+import json
 import os
-import shutil
-from scenedetect import open_video, SceneManager, ContentDetector
+import random
+import re
+import subprocess
+import tempfile
 
-def process_campaign_remix(tiktok_url, raw_video_files):
-    if not tiktok_url:
-        return None, "⚠️ Please paste a valid TikTok link."
-    if not raw_video_files:
-        return None, "⚠️ Please upload at least 1 raw trailer clip."
-    
-    os.makedirs("/tmp/raw_staging", exist_ok=True)
-    for f in raw_video_files:
-        shutil.copy(f.name, os.path.join("/tmp/raw_staging", os.path.basename(f.name)))
-    
-    ref_path = "/tmp/reference.mp4"
-    if os.path.exists(ref_path):
-        os.remove(ref_path)
-    
-    # 1. Download reference TikTok
-    cmd_dl = ["yt-dlp", "-o", ref_path, tiktok_url]
-    res_dl = subprocess.run(cmd_dl, capture_output=True, text=True)
-    if not os.path.exists(ref_path):
-        return None, f"Failed to download TikTok reference: {res_dl.stderr[:200]}"
-    
-    # 2. Extract scene cuts
-    video = open_video(ref_path)
-    scene_manager = SceneManager()
-    scene_manager.add_detector(ContentDetector(threshold=27.0))
-    scene_manager.detect_scenes(video)
-    scene_list = scene_manager.get_scene_list()
-    
-    cut_durations = [scene[1].get_seconds() - scene[0].get_seconds() for scene in scene_list]
-    if not cut_durations:
-        cut_durations = [1.5, 1.8, 1.4, 2.0, 1.8, 2.2]
-    
-    # 3. Render 1080x1920 MP4 via FFmpeg
-    raw_clips = sorted([os.path.join("/tmp/raw_staging", f) for f in os.listdir("/tmp/raw_staging") if f.endswith(".mp4")])
-    output_path = "/tmp/Final_Compliant_Edit.mp4"
-    if os.path.exists(output_path):
-        os.remove(output_path)
-        
-    cmd = ["ffmpeg", "-y"]
-    filter_parts = []
-    concat_chain = ""
-    n_cuts = min(len(cut_durations), len(raw_clips) * 2)
-    
-    for i in range(n_cuts):
-        clip_src = raw_clips[i % len(raw_clips)]
-        dur = max(0.6, round(cut_durations[i % len(cut_durations)], 2))
-        cmd.extend(["-ss", "0.5", "-t", str(dur), "-i", clip_src])
-        filter_parts.append(f"[{i}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[v{i}]")
-        concat_chain += f"[v{i}][{i}:a]"
-        
-    filter_parts.append(f"{concat_chain}concat=n={n_cuts}:v=1:a=1[outv][outa]")
-    cmd.extend([
-        "-filter_complex", ";".join(filter_parts),
-        "-map", "[outv]", "-map", "[outa]",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22",
-        "-c:a", "aac", "-b:a", "192k",
-        output_path
-    ])
-    subprocess.run(cmd, check=True)
-    
-    status_msg = f"✓ Success! Detected {len(cut_durations)} cuts and re-edited into a compliant 1080x1920 video."
-    return output_path, status_msg
+import gradio as gr
 
-custom_css = """
-body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background-color: #0f172a; color: #f8fafc; }
-.gradio-container { max-width: 480px !important; margin: auto !important; padding: 16px !important; }
-button.primary { background: linear-gradient(135deg, #6366f1, #a855f7) !important; color: white !important; font-weight: 700 !important; border-radius: 12px !important; }
+MIN_LEN, TARGET_MIN, TARGET_MAX = 10.0, 12.0, 25.0
+
+
+def probe(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type",
+         "-of", "json", path], capture_output=True, text=True).stdout
+    info = json.loads(out)
+    dur = float(info["format"]["duration"])
+    has_audio = any(s.get("codec_type") == "audio" for s in info.get("streams", []))
+    return dur, has_audio
+
+
+def as_path(f):
+    return f if isinstance(f, str) else getattr(f, "name", str(f))
+
+
+def clean_text(t):
+    return re.sub(r"[^A-Za-z0-9 .,!?-]", "", t or "").strip()
+
+
+def pick_clips(clips, variation):
+    rng = random.Random(int(variation))
+    order = clips[:]
+    rng.shuffle(order)
+    chosen, total = [], 0.0
+    for c in order:
+        if total + c["dur"] > TARGET_MAX:
+            continue
+        chosen.append(c)
+        total += c["dur"]
+        if total >= TARGET_MIN:
+            break
+    return chosen, total
+
+
+def normalise(c, dst, text):
+    vf = ("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+          "setsar=1,fps=30,format=yuv420p")
+    if text:
+        vf += (",drawtext=text='%s':fontcolor=white:fontsize=64:box=1:boxcolor=black@0.55:"
+               "boxborderw=24:x=(w-text_w)/2:y=h*0.72" % text)
+    cmd = ["ffmpeg", "-y", "-i", c["path"]]
+    if not c["audio"]:
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-shortest"]
+    cmd += ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", dst]
+    subprocess.run(cmd, check=True, capture_output=True)
+
+
+def build_caption(hook, extra1, extra2):
+    tags = ["#BlizzardPartner", "#Overwatch"]
+    for t in (extra1, extra2):
+        t = (t or "").strip().replace(" ", "")
+        if t:
+            tags.append(t if t.startswith("#") else "#" + t)
+    tags = tags[:4]
+    return "Ad | %s %s" % (clean_text(hook), " ".join(tags)), len(tags)
+
+
+def make_edit(files, overlay, hook, tag3, tag4, variation):
+    if not files:
+        return None, "Upload at least one trailer clip.", ""
+    clips = []
+    for f in files:
+        p = as_path(f)
+        try:
+            d, a = probe(p)
+            clips.append({"path": p, "dur": d, "audio": a})
+        except Exception:
+            continue
+    if not clips:
+        return None, "Could not read those files.", ""
+    chosen, total = pick_clips(clips, variation)
+    if not chosen:
+        longest = max(clips, key=lambda c: c["dur"])
+        chosen, total = [longest], longest["dur"]
+    if total < MIN_LEN:
+        return None, "Your clips only add up to %.1fs. Upload more clips (minimum 10s)." % total, ""
+    work = tempfile.mkdtemp()
+    text = clean_text(overlay)
+    parts = []
+    for i, c in enumerate(chosen):
+        dst = os.path.join(work, "p%d.mp4" % i)
+        normalise(c, dst, text)
+        parts.append(dst)
+    lst = os.path.join(work, "list.txt")
+    with open(lst, "w") as fh:
+        fh.write("".join("file '%s'\n" % p for p in parts))
+    out = os.path.join(work, "edit_v%d.mp4" % int(variation))
+    subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst,
+                    "-c", "copy", out], check=True, capture_output=True)
+    cap, _ = build_caption(hook, tag3, tag4)
+    msg = "Done: %d clips, %.1fs, 1080x1920. Whole clips used, so spoken lines are complete." % (len(chosen), total)
+    return out, msg, cap
+
+
+CSS = """
+.gradio-container {max-width: 480px !important; margin: auto !important;}
+button.primary {background: linear-gradient(135deg,#6366f1,#a855f7) !important; color: #fff !important; border-radius: 12px !important; font-weight: 700 !important;}
 """
 
-with gr.Blocks(css=custom_css, title="AutoClipper App") as demo:
-    gr.Markdown("# ⚡ AutoClipper Mobile")
-    gr.Markdown("Turn winning TikTok templates into compliant edits using your clean trailer clips.")
-    
-    with gr.Column():
-        tiktok_input = gr.Textbox(label="Winning TikTok Link", placeholder="Paste TikTok URL here...", lines=1)
-        clips_input = gr.File(label="Upload Clean Trailer Clips", file_count="multiple", file_types=["video"])
-        render_btn = gr.Button("⚡ Generate Remixed Edit", variant="primary", size="lg")
-        
-        status_output = gr.Markdown("")
-        video_output = gr.Video(label="Finished 1080x1920 Video (Tap to Save)", format="mp4")
-        
-    render_btn.click(
-        fn=process_campaign_remix,
-        inputs=[tiktok_input, clips_input],
-        outputs=[video_output, status_output]
-    )
+with gr.Blocks(css=CSS, title="AutoClipper") as demo:
+    gr.Markdown("# AutoClipper\nBuild a 12-25s vertical edit from your official trailer clips.")
+    files = gr.File(label="Trailer clips", file_count="multiple", file_types=["video"], type="filepath")
+    overlay = gr.Textbox(label="On-screen text (English, optional)", placeholder="e.g. Who are you picking?")
+    variation = gr.Number(label="Variation (change for a different edit)", value=1, precision=0)
+    hook = gr.Textbox(label="Caption text", placeholder="Your caption...")
+    tag3 = gr.Textbox(label="Extra hashtag 3 (optional)")
+    tag4 = gr.Textbox(label="Extra hashtag 4 (optional)")
+    btn = gr.Button("Make my edit", variant="primary", size="lg")
+    status = gr.Markdown()
+    video = gr.Video(label="Your edit (press and hold to save)")
+    caption = gr.Textbox(label="Caption to paste into TikTok", lines=3, show_copy_button=True)
+    btn.click(make_edit, [files, overlay, hook, tag3, tag4, variation], [video, status, caption])
 
 if __name__ == "__main__":
     demo.launch(share=True)
