@@ -1,14 +1,29 @@
+import importlib
 import json
 import os
 import random
 import re
 import subprocess
+import sys
 import tempfile
 
 import gradio as gr
 import requests
 
+
+def ensure(pkg, mod):
+    try:
+        importlib.import_module(mod)
+    except Exception:
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', pkg], check=False)
+
+
+ensure('faster-whisper', 'faster_whisper')
+ensure('rapidfuzz', 'rapidfuzz')
+ensure('scenedetect[opencv]', 'scenedetect')
+
 FONT = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+MODEL = {}
 
 
 def probe(path):
@@ -40,11 +55,14 @@ def clean_text(t):
     return re.sub(r'[^A-Za-z0-9 .,!?-]', '', t or '').strip()
 
 
-def render_seg(src, start, dur, audio, dst, fit, text):
+def render_seg(src, start, dur, audio, dst, fit, text, zoom=1.0):
     if fit == 'Blur fill':
-        vf = 'split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:5[bg];[b]scale=1080:1920:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p'
+        vf = 'split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:5[bg];[b]scale=1080:1920:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2'
     else:
-        vf = 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,format=yuv420p'
+        vf = 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920'
+    if zoom > 1.001:
+        vf += ',scale=%d:%d,crop=1080:1920' % (int(1080 * zoom) // 2 * 2, int(1920 * zoom) // 2 * 2)
+    vf += ',setsar=1,fps=30,format=yuv420p'
     if text:
         q = chr(39)
         ff = (':fontfile=' + FONT) if os.path.exists(FONT) else ''
@@ -119,10 +137,11 @@ def analyse_ref(path):
     sm = SceneManager()
     sm.add_detector(ContentDetector(threshold=27.0))
     sm.detect_scenes(video)
-    durs = [max(0.4, (e - s).get_seconds()) for s, e in sm.get_scene_list()]
-    if not durs:
-        durs = [2.0] * 6
-    return durs
+    shots = [(s.get_seconds(), e.get_seconds()) for s, e in sm.get_scene_list()]
+    shots = [(s, e) for s, e in shots if e - s >= 0.3]
+    if not shots:
+        shots = [(0.0, probe(path)['dur'])]
+    return shots
 
 
 def make_plan(durs, lo, hi):
@@ -135,6 +154,89 @@ def make_plan(durs, lo, hi):
         t += d
         i += 1
     return plan, target
+
+
+def transcribe(path, size):
+    from faster_whisper import WhisperModel
+    if MODEL.get('size') != size:
+        MODEL['size'] = size
+        MODEL['m'] = WhisperModel(size, device='auto', compute_type='auto')
+    segs, _ = MODEL['m'].transcribe(path, word_timestamps=True, vad_filter=True)
+    words = []
+    for s in segs:
+        for w in (s.words or []):
+            t = re.sub(r'[^a-z0-9]', '', w.word.lower())
+            if t:
+                words.append((t, float(w.start), float(w.end)))
+    return words
+
+
+def find_match(ref_w, src_words):
+    from rapidfuzz import fuzz
+    n = len(ref_w)
+    target = ' '.join(ref_w)
+    best = (0, None, None)
+    for ci, sw in enumerate(src_words):
+        for i in range(0, len(sw) - n + 1):
+            cand = ' '.join(x[0] for x in sw[i:i + n])
+            sc = fuzz.ratio(target, cand)
+            if sc > best[0]:
+                best = (sc, ci, i)
+    return best
+
+
+def match_plan(ref_shots, ref_words, src_words):
+    plan = []
+    for s0, e0 in ref_shots:
+        ws = [w for w in ref_words if w[1] >= s0 - 0.05 and w[2] <= e0 + 0.05]
+        item = {'d': e0 - s0, 'src': None, 's': 0.0, 'score': 0}
+        if len(ws) >= 3:
+            sc, ci, i = find_match([w[0] for w in ws], src_words)
+            if ci is not None and sc >= 70:
+                first = src_words[ci][i]
+                item = {'d': e0 - s0, 'src': ci, 's': max(0.0, first[1] - (ws[0][1] - s0)), 'score': sc}
+        plan.append(item)
+    return plan
+
+
+def edit_matched(plan, clips, seed, lo, hi, fit, text, work, idx):
+    rng = random.Random(seed)
+    parts, total, prev = [], 0.0, None
+    for n, p in enumerate(plan):
+        d = p['d'] * rng.uniform(0.92, 1.08)
+        if p['src'] is not None:
+            ci, s = p['src'], p['s'] + rng.uniform(-0.12, 0.12)
+        elif prev:
+            ci, s = prev
+        else:
+            ci = rng.randrange(len(clips))
+            s = rng.uniform(0, max(0.0, clips[ci]['dur'] - d))
+        s = max(0.0, s)
+        d = min(d, clips[ci]['dur'] - s, hi - total)
+        if d < 0.4:
+            continue
+        fp = os.path.join(work, 'm%d_%d.mp4' % (idx, n))
+        render_seg(clips[ci]['path'], s, d, clips[ci]['audio'], fp, fit, text, rng.uniform(1.0, 1.08))
+        parts.append(fp)
+        prev = (ci, s + d)
+        total += d
+    guard = 0
+    while total < lo and prev and guard < 30:
+        guard += 1
+        ci, s = prev
+        d = min(2.0, clips[ci]['dur'] - s, hi - total)
+        if d < 0.4:
+            break
+        fp = os.path.join(work, 'x%d_%d.mp4' % (idx, guard))
+        render_seg(clips[ci]['path'], s, d, clips[ci]['audio'], fp, fit, text, 1.0)
+        parts.append(fp)
+        prev = (ci, s + d)
+        total += d
+    if not parts:
+        return None, 0.0
+    out = os.path.join(work, 'edit_%d.mp4' % (idx + 1))
+    concat(parts, out)
+    return out, total
 
 
 def edit_pace(clips, plan, seed, fit, text, work, idx):
@@ -193,7 +295,7 @@ def build_caption(rules, topic, manual, key, model):
     return (body + ' ' + ' '.join(tags)).strip()
 
 
-def run(files, refs, rules_text, key, model, topic, caption_in, min_s, max_s, how_many, whole, fit, overlay):
+def run(files, refs, rules_text, key, model, topic, caption_in, min_s, max_s, how_many, whole, fit, overlay, match, wsize):
     clips = load(files)
     if not clips:
         return None, 'Upload at least one video.', ''
@@ -203,29 +305,50 @@ def run(files, refs, rules_text, key, model, topic, caption_in, min_s, max_s, ho
     if lo > hi:
         lo, hi = hi, lo
     force_whole = bool(rules.get('complete_sentences_required')) or bool(rules.get('original_audio_required')) or whole
-    ref_list = []
-    ref_notes = []
+    items, ref_notes = [], []
     for r in load(refs):
         try:
-            d = analyse_ref(r['path'])
-            ref_list.append(d)
-            ref_notes.append('%d shots, avg %.1fs' % (len(d), sum(d) / len(d)))
+            shots = analyse_ref(r['path'])
+            items.append({'path': r['path'], 'shots': shots, 'words': None})
+            ref_notes.append('%d shots, avg %.1fs' % (len(shots), sum(e - s for s, e in shots) / len(shots)))
         except Exception as e:
             ref_notes.append('could not read a reference (%s)' % str(e)[:60])
-    if not ref_list:
-        ref_list = [[2.0] * 12]
+    use_match = bool(match) and len(items) > 0
+    src_words = None
+    if use_match:
+        try:
+            src_words = [transcribe(c['path'], wsize) for c in clips]
+            for it in items:
+                it['words'] = transcribe(it['path'], wsize)
+        except Exception as e:
+            use_match = False
+            ref_notes.append('footage matching unavailable (%s), using timing only' % str(e)[:80])
+    if not items:
+        items = [{'path': None, 'shots': [(k * 2.0, (k + 1) * 2.0) for k in range(12)], 'words': None}]
         ref_notes.append('no reference, default 2s pacing')
     work = tempfile.mkdtemp()
     text = clean_text(overlay)
     outs, lines = [], []
     for i in range(int(how_many)):
-        durs = ref_list[i % len(ref_list)]
+        it = items[i % len(items)]
+        durs = [e - s for s, e in it['shots']]
         plan, target = make_plan(durs, lo, hi)
+        detail = ''
         try:
-            if force_whole:
-                o, total = edit_whole(clips, target, hi, i + 1, fit, text, work, i)
-            else:
-                o, total = edit_pace(clips, plan, i + 1, fit, text, work, i)
+            o = None
+            if use_match and it['words'] is not None:
+                mp = match_plan(it['shots'], it['words'], src_words)
+                matched = [p for p in mp if p['src'] is not None]
+                if matched:
+                    o, total = edit_matched(mp, clips, i + 1, lo, hi, fit, text, work, i)
+                    detail = ', matched %d of %d shots (avg score %.0f)' % (len(matched), len(mp), sum(p['score'] for p in matched) / len(matched))
+                else:
+                    detail = ', no matching footage found, used timing only'
+            if o is None:
+                if force_whole:
+                    o, total = edit_whole(clips, target, hi, i + 1, fit, text, work, i)
+                else:
+                    o, total = edit_pace(clips, plan, i + 1, fit, text, work, i)
         except subprocess.CalledProcessError as e:
             lines.append('Edit %d failed: %s' % (i + 1, (e.stderr or b'').decode(errors='ignore')[-200:]))
             continue
@@ -236,13 +359,16 @@ def run(files, refs, rules_text, key, model, topic, caption_in, min_s, max_s, ho
         ok_len = lo - 0.3 <= info['dur'] <= hi + 0.3
         ok_res = info['w'] == 1080 and info['h'] == 1920
         outs.append(o)
-        lines.append('- Edit %d: %.1fs %s, %dx%d %s, audio %s' % (i + 1, info['dur'], 'OK' if ok_len else 'OUTSIDE %.0f-%.0fs' % (lo, hi), info['w'], info['h'], 'OK' if ok_res else 'WRONG SIZE', 'yes' if info['audio'] else 'no'))
+        lines.append('- Edit %d: %.1fs %s, %dx%d %s, audio %s%s' % (i + 1, info['dur'], 'OK' if ok_len else 'OUTSIDE %.0f-%.0fs' % (lo, hi), info['w'], info['h'], 'OK' if ok_res else 'WRONG SIZE', 'yes' if info['audio'] else 'no', detail))
     caption = build_caption(rules, topic, caption_in, key, model)
     nl = chr(10)
-    head = ['Rules: ' + note, 'Length limits used: %.0f to %.0f seconds.' % (lo, hi), 'Mode: ' + ('whole clips (keeps speech and original audio intact)' if force_whole else 'reference pacing') + '.', 'References: ' + '; '.join(ref_notes) + '.']
+    mode = 'matching the reference footage with small variations' if use_match else ('whole clips' if force_whole else 'reference pacing')
+    head = ['Rules: ' + note, 'Length limits used: %.0f to %.0f seconds.' % (lo, hi), 'Mode: ' + mode + '.', 'References: ' + '; '.join(ref_notes) + '.']
     summ = rules.get('summary') or []
     if summ:
         head.append('Rule summary: ' + ' | '.join(str(s) for s in summ))
+    if use_match and rules.get('complete_sentences_required'):
+        head.append('The rules want complete sentences, so check each edit starts and ends cleanly.')
     tag_n = len(re.findall(r'#[A-Za-z0-9_]+', caption))
     mx = num(rules.get('max_hashtags'))
     if mx and tag_n > mx:
@@ -252,11 +378,11 @@ def run(files, refs, rules_text, key, model, topic, caption_in, min_s, max_s, ho
 
 
 with gr.Blocks(title='Clipper') as demo:
-    gr.Markdown('# Clipper' + chr(10) + 'Paste the rules or the campaign link, add your clips, get compliant vertical edits. Works for any topic.')
+    gr.Markdown('# Clipper' + chr(10) + 'Paste the rules or the campaign link, add the source footage and the top clips you want to follow, get similar edits.')
     rules_text = gr.Textbox(label='1. Paste the campaign rules, or the campaign / Google Doc link', lines=8)
     key = gr.Textbox(label='Gemini API key (typed here, never saved)', type='password')
-    files = gr.File(label='2. Your source clips', file_count='multiple', file_types=['video'], type='filepath')
-    refs = gr.File(label='3. Reference videos (screen recordings of top TikToks, optional)', file_count='multiple', file_types=['video'], type='filepath')
+    files = gr.File(label='2. Source footage (the full videos or clips to cut from)', file_count='multiple', file_types=['video'], type='filepath')
+    refs = gr.File(label='3. Top clips to follow (screen recordings)', file_count='multiple', file_types=['video'], type='filepath')
     topic = gr.Textbox(label='What is the video about? (for the caption)')
     caption_in = gr.Textbox(label='Or write your own caption text (optional)')
     how_many = gr.Slider(1, 8, value=3, step=1, label='How many edits')
@@ -265,13 +391,15 @@ with gr.Blocks(title='Clipper') as demo:
     report = gr.Markdown()
     caption = gr.Textbox(label='Caption to paste', lines=3)
     with gr.Accordion('Advanced', open=False):
+        match = gr.Checkbox(value=True, label='Follow the same footage as the top clips (finds their moments in your source)')
+        wsize = gr.Radio(['tiny', 'base', 'small'], value='base', label='Speech matching accuracy (bigger is slower)')
         model = gr.Textbox(label='Gemini model', value='gemini-2.5-flash')
         min_s = gr.Slider(5, 60, value=10, step=1, label='Minimum seconds (used if rules do not say)')
         max_s = gr.Slider(10, 180, value=30, step=1, label='Maximum seconds (used if rules do not say)')
         whole = gr.Checkbox(value=False, label='Always keep clips whole')
         fit = gr.Radio(['Crop to fill', 'Blur fill'], value='Crop to fill', label='Vertical style')
         overlay = gr.Textbox(label='On-screen text (optional)')
-    btn.click(run, [files, refs, rules_text, key, model, topic, caption_in, min_s, max_s, how_many, whole, fit, overlay], [out, report, caption])
+    btn.click(run, [files, refs, rules_text, key, model, topic, caption_in, min_s, max_s, how_many, whole, fit, overlay, match, wsize], [out, report, caption])
 
 if __name__ == '__main__':
     demo.launch(share=True)
