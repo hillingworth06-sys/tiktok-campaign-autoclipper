@@ -6,122 +6,255 @@ import subprocess
 import tempfile
 
 import gradio as gr
+import requests
 
-MIN_LEN, TARGET_MIN, TARGET_MAX = 10.0, 12.0, 25.0
+FONT = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
 
 
 def probe(path):
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type",
-         "-of", "json", path], capture_output=True, text=True).stdout
+    out = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration:stream=codec_type,width,height', '-of', 'json', path], capture_output=True, text=True).stdout
     info = json.loads(out)
-    dur = float(info["format"]["duration"])
-    has_audio = any(s.get("codec_type") == "audio" for s in info.get("streams", []))
-    return dur, has_audio
+    streams = info.get('streams', [])
+    vid = [s for s in streams if s.get('codec_type') == 'video']
+    return {'dur': float(info['format']['duration']), 'audio': any(s.get('codec_type') == 'audio' for s in streams), 'w': vid[0].get('width') if vid else 0, 'h': vid[0].get('height') if vid else 0}
 
 
 def as_path(f):
-    return f if isinstance(f, str) else getattr(f, "name", str(f))
+    return f if isinstance(f, str) else getattr(f, 'name', str(f))
+
+
+def load(files):
+    out = []
+    for f in files or []:
+        p = as_path(f)
+        try:
+            d = probe(p)
+            d['path'] = p
+            out.append(d)
+        except Exception:
+            continue
+    return out
 
 
 def clean_text(t):
-    return re.sub(r"[^A-Za-z0-9 .,!?-]", "", t or "").strip()
+    return re.sub(r'[^A-Za-z0-9 .,!?-]', '', t or '').strip()
 
 
-def pick_clips(clips, variation):
-    rng = random.Random(int(variation))
-    order = clips[:]
-    rng.shuffle(order)
-    chosen, total = [], 0.0
-    for c in order:
-        if total + c["dur"] > TARGET_MAX:
-            continue
-        chosen.append(c)
-        total += c["dur"]
-        if total >= TARGET_MIN:
-            break
-    return chosen, total
-
-
-def normalise(c, dst, text):
-    vf = ("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-          "setsar=1,fps=30,format=yuv420p")
+def render_seg(src, start, dur, audio, dst, fit, text):
+    if fit == 'Blur fill':
+        vf = 'split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:5[bg];[b]scale=1080:1920:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p'
+    else:
+        vf = 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,format=yuv420p'
     if text:
-        vf += (",drawtext=text='%s':fontcolor=white:fontsize=64:box=1:boxcolor=black@0.55:"
-               "boxborderw=24:x=(w-text_w)/2:y=h*0.72" % text)
-    cmd = ["ffmpeg", "-y", "-i", c["path"]]
-    if not c["audio"]:
-        cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-shortest"]
-    cmd += ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", dst]
+        q = chr(39)
+        ff = (':fontfile=' + FONT) if os.path.exists(FONT) else ''
+        vf += ',drawtext=text=' + q + text + q + ff + ':fontcolor=white:fontsize=64:box=1:boxcolor=black@0.55:boxborderw=24:x=(w-text_w)/2:y=h*0.72'
+    cmd = ['ffmpeg', '-y', '-ss', '%.2f' % start, '-t', '%.2f' % dur, '-i', src]
+    if not audio:
+        cmd += ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-shortest']
+    cmd += ['-vf', vf, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', dst]
     subprocess.run(cmd, check=True, capture_output=True)
 
 
-def build_caption(hook, extra1, extra2):
-    tags = ["#BlizzardPartner", "#Overwatch"]
-    for t in (extra1, extra2):
-        t = (t or "").strip().replace(" ", "")
-        if t:
-            tags.append(t if t.startswith("#") else "#" + t)
-    tags = tags[:4]
-    return "Ad | %s %s" % (clean_text(hook), " ".join(tags)), len(tags)
+def concat(parts, dst):
+    lst = dst + '.txt'
+    with open(lst, 'w') as fh:
+        fh.write(''.join("file '%s'" % p + chr(10) for p in parts))
+    subprocess.run(['ffmpeg', '-y', '-f', 'concat', '-safe', '0', '-i', lst, '-c', 'copy', dst], check=True, capture_output=True)
 
 
-def make_edit(files, overlay, hook, tag3, tag4, variation):
-    if not files:
-        return None, "Upload at least one trailer clip.", ""
-    clips = []
-    for f in files:
-        p = as_path(f)
-        try:
-            d, a = probe(p)
-            clips.append({"path": p, "dur": d, "audio": a})
-        except Exception:
+def gemini_json(key, model, prompt):
+    url = 'https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent' % model
+    r = requests.post(url, headers={'x-goog-api-key': key, 'Content-Type': 'application/json'}, json={'contents': [{'parts': [{'text': prompt}]}], 'generationConfig': {'responseMimeType': 'application/json'}}, timeout=60)
+    r.raise_for_status()
+    txt = r.json()['candidates'][0]['content']['parts'][0]['text']
+    return json.loads(txt)
+
+
+RULE_PROMPT = ('Read these video campaign rules and return ONLY JSON with keys: min_seconds (number or null), max_seconds (number or null), required_hashtags_in_order (list of strings), max_hashtags (number or null), disclosure_text (string or null), complete_sentences_required (true/false), original_audio_required (true/false), language (string or null), banned (list of short strings), summary (list of 3 to 6 short strings). Rules:' + chr(10))
+
+
+def num(v):
+    try:
+        return float(v)
+    except Exception:
+        return None
+
+
+def read_rules(key, model, text):
+    base = {'min_seconds': None, 'max_seconds': None, 'required_hashtags_in_order': [], 'max_hashtags': None, 'disclosure_text': None, 'complete_sentences_required': False, 'original_audio_required': False, 'language': None, 'banned': [], 'summary': []}
+    if not key or not (text or '').strip():
+        return base, 'No Gemini key or rules text, so the slider values are used.'
+    try:
+        data = gemini_json(key.strip(), model.strip(), RULE_PROMPT + text)
+        if isinstance(data, list) and data:
+            data = data[0]
+        if isinstance(data, dict):
+            base.update({k: v for k, v in data.items() if k in base and v is not None})
+        return base, 'Rules read by Gemini.'
+    except Exception as e:
+        return base, 'Gemini failed (%s), so the slider values are used.' % str(e)[:150]
+
+
+def analyse_ref(path):
+    from scenedetect import open_video, SceneManager, ContentDetector
+    video = open_video(path)
+    sm = SceneManager()
+    sm.add_detector(ContentDetector(threshold=27.0))
+    sm.detect_scenes(video)
+    durs = [max(0.4, (e - s).get_seconds()) for s, e in sm.get_scene_list()]
+    if not durs:
+        durs = [2.0] * 6
+    return durs
+
+
+def make_plan(durs, lo, hi):
+    total = sum(durs)
+    target = min(max(total, lo), hi)
+    plan, t, i = [], 0.0, 0
+    while t < target - 0.05 and i < 300:
+        d = min(durs[i % len(durs)], target - t)
+        plan.append(d)
+        t += d
+        i += 1
+    return plan, target
+
+
+def edit_pace(clips, plan, seed, fit, text, work, idx):
+    rng = random.Random(seed)
+    parts, total = [], 0.0
+    for n, d in enumerate(plan):
+        c = rng.choice(clips)
+        dd = min(d, c['dur'])
+        start = rng.uniform(0, max(0.0, c['dur'] - dd))
+        p = os.path.join(work, 'p%d_%d.mp4' % (idx, n))
+        render_seg(c['path'], start, dd, c['audio'], p, fit, text)
+        parts.append(p)
+        total += dd
+    out = os.path.join(work, 'edit_%d.mp4' % (idx + 1))
+    concat(parts, out)
+    return out, total
+
+
+def edit_whole(clips, target, hi, seed, fit, text, work, idx):
+    rng = random.Random(seed)
+    order = clips[:]
+    rng.shuffle(order)
+    parts, total = [], 0.0
+    for n, c in enumerate(order):
+        if total + c['dur'] > hi:
             continue
+        p = os.path.join(work, 'w%d_%d.mp4' % (idx, n))
+        render_seg(c['path'], 0, c['dur'], c['audio'], p, fit, text)
+        parts.append(p)
+        total += c['dur']
+        if total >= target:
+            break
+    if not parts:
+        return None, 0.0
+    out = os.path.join(work, 'edit_%d.mp4' % (idx + 1))
+    concat(parts, out)
+    return out, total
+
+
+def build_caption(rules, topic, manual, key, model):
+    body = (manual or '').strip()
+    if not body and key and (topic or '').strip():
+        try:
+            data = gemini_json(key.strip(), model.strip(), 'Write one short engaging TikTok caption (no hashtags) about: ' + topic + '. Return ONLY JSON like {"caption": "..."}.')
+            body = str(data.get('caption', '')) if isinstance(data, dict) else ''
+        except Exception:
+            body = ''
+    body = re.sub(r'#[A-Za-z0-9_]+', '', body).strip()
+    disc = rules.get('disclosure_text')
+    if disc and disc.lower() not in body.lower():
+        body = (disc + ' ' + body).strip()
+    tags = ['#' + str(t).lstrip('#') for t in (rules.get('required_hashtags_in_order') or [])]
+    mx = num(rules.get('max_hashtags'))
+    if mx:
+        tags = tags[:int(mx)]
+    return (body + ' ' + ' '.join(tags)).strip()
+
+
+def run(files, refs, rules_text, key, model, topic, caption_in, min_s, max_s, how_many, whole, fit, overlay):
+    clips = load(files)
     if not clips:
-        return None, "Could not read those files.", ""
-    chosen, total = pick_clips(clips, variation)
-    if not chosen:
-        longest = max(clips, key=lambda c: c["dur"])
-        chosen, total = [longest], longest["dur"]
-    if total < MIN_LEN:
-        return None, "Your clips only add up to %.1fs. Upload more clips (minimum 10s)." % total, ""
+        return None, 'Upload at least one video.', ''
+    rules, note = read_rules(key, model, rules_text)
+    lo = num(rules.get('min_seconds')) or float(min_s)
+    hi = num(rules.get('max_seconds')) or float(max_s)
+    if lo > hi:
+        lo, hi = hi, lo
+    force_whole = bool(rules.get('complete_sentences_required')) or bool(rules.get('original_audio_required')) or whole
+    ref_list = []
+    ref_notes = []
+    for r in load(refs):
+        try:
+            d = analyse_ref(r['path'])
+            ref_list.append(d)
+            ref_notes.append('%d shots, avg %.1fs' % (len(d), sum(d) / len(d)))
+        except Exception as e:
+            ref_notes.append('could not read a reference (%s)' % str(e)[:60])
+    if not ref_list:
+        ref_list = [[2.0] * 12]
+        ref_notes.append('no reference, default 2s pacing')
     work = tempfile.mkdtemp()
     text = clean_text(overlay)
-    parts = []
-    for i, c in enumerate(chosen):
-        dst = os.path.join(work, "p%d.mp4" % i)
-        normalise(c, dst, text)
-        parts.append(dst)
-    lst = os.path.join(work, "list.txt")
-    with open(lst, "w") as fh:
-        fh.write("".join("file '%s'\n" % p for p in parts))
-    out = os.path.join(work, "edit_v%d.mp4" % int(variation))
-    subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst,
-                    "-c", "copy", out], check=True, capture_output=True)
-    cap, _ = build_caption(hook, tag3, tag4)
-    msg = "Done: %d clips, %.1fs, 1080x1920. Whole clips used, so spoken lines are complete." % (len(chosen), total)
-    return out, msg, cap
+    outs, lines = [], []
+    for i in range(int(how_many)):
+        durs = ref_list[i % len(ref_list)]
+        plan, target = make_plan(durs, lo, hi)
+        try:
+            if force_whole:
+                o, total = edit_whole(clips, target, hi, i + 1, fit, text, work, i)
+            else:
+                o, total = edit_pace(clips, plan, i + 1, fit, text, work, i)
+        except subprocess.CalledProcessError as e:
+            lines.append('Edit %d failed: %s' % (i + 1, (e.stderr or b'').decode(errors='ignore')[-200:]))
+            continue
+        if not o:
+            lines.append('Edit %d: no clips fit the length limits.' % (i + 1))
+            continue
+        info = probe(o)
+        ok_len = lo - 0.3 <= info['dur'] <= hi + 0.3
+        ok_res = info['w'] == 1080 and info['h'] == 1920
+        outs.append(o)
+        lines.append('- Edit %d: %.1fs %s, %dx%d %s, audio %s' % (i + 1, info['dur'], 'OK' if ok_len else 'OUTSIDE %.0f-%.0fs' % (lo, hi), info['w'], info['h'], 'OK' if ok_res else 'WRONG SIZE', 'yes' if info['audio'] else 'no'))
+    caption = build_caption(rules, topic, caption_in, key, model)
+    nl = chr(10)
+    head = ['Rules: ' + note, 'Length limits used: %.0f to %.0f seconds.' % (lo, hi), 'Mode: ' + ('whole clips (keeps speech and original audio intact)' if force_whole else 'reference pacing') + '.', 'References: ' + '; '.join(ref_notes) + '.']
+    summ = rules.get('summary') or []
+    if summ:
+        head.append('Rule summary: ' + ' | '.join(str(s) for s in summ))
+    tag_n = len(re.findall(r'#[A-Za-z0-9_]+', caption))
+    mx = num(rules.get('max_hashtags'))
+    if mx and tag_n > mx:
+        head.append('Caption has too many hashtags.')
+    report = nl.join(head + [''] + lines + ['', 'Always watch each edit before posting.'])
+    return (outs or None), report, caption
 
 
-CSS = """
-.gradio-container {max-width: 480px !important; margin: auto !important;}
-button.primary {background: linear-gradient(135deg,#6366f1,#a855f7) !important; color: #fff !important; border-radius: 12px !important; font-weight: 700 !important;}
-"""
+with gr.Blocks(title='Clipper') as demo:
+    gr.Markdown('# Clipper' + chr(10) + 'Paste the rules, add your clips, get compliant vertical edits. Works for any topic.')
+    rules_text = gr.Textbox(label='1. Paste the campaign rules', lines=8)
+    key = gr.Textbox(label='Gemini API key (typed here, never saved)', type='password')
+    files = gr.File(label='2. Your source clips', file_count='multiple', file_types=['video'], type='filepath')
+    refs = gr.File(label='3. Reference videos (screen recordings of top TikToks, optional)', file_count='multiple', file_types=['video'], type='filepath')
+    topic = gr.Textbox(label='What is the video about? (for the caption)')
+    caption_in = gr.Textbox(label='Or write your own caption text (optional)')
+    how_many = gr.Slider(1, 8, value=3, step=1, label='How many edits')
+    btn = gr.Button('Make my edits', variant='primary')
+    out = gr.File(label='Finished videos', file_count='multiple')
+    report = gr.Markdown()
+    caption = gr.Textbox(label='Caption to paste', lines=3)
+    with gr.Accordion('Advanced', open=False):
+        model = gr.Textbox(label='Gemini model', value='gemini-2.5-flash')
+        min_s = gr.Slider(5, 60, value=10, step=1, label='Minimum seconds (used if rules do not say)')
+        max_s = gr.Slider(10, 180, value=30, step=1, label='Maximum seconds (used if rules do not say)')
+        whole = gr.Checkbox(value=False, label='Always keep clips whole')
+        fit = gr.Radio(['Crop to fill', 'Blur fill'], value='Crop to fill', label='Vertical style')
+        overlay = gr.Textbox(label='On-screen text (optional)')
+    btn.click(run, [files, refs, rules_text, key, model, topic, caption_in, min_s, max_s, how_many, whole, fit, overlay], [out, report, caption])
 
-with gr.Blocks(css=CSS, title="AutoClipper") as demo:
-    gr.Markdown("# AutoClipper\nBuild a 12-25s vertical edit from your official trailer clips.")
-    files = gr.File(label="Trailer clips", file_count="multiple", file_types=["video"], type="filepath")
-    overlay = gr.Textbox(label="On-screen text (English, optional)", placeholder="e.g. Who are you picking?")
-    variation = gr.Number(label="Variation (change for a different edit)", value=1, precision=0)
-    hook = gr.Textbox(label="Caption text", placeholder="Your caption...")
-    tag3 = gr.Textbox(label="Extra hashtag 3 (optional)")
-    tag4 = gr.Textbox(label="Extra hashtag 4 (optional)")
-    btn = gr.Button("Make my edit", variant="primary", size="lg")
-    status = gr.Markdown()
-    video = gr.Video(label="Your edit (press and hold to save)")
-    caption = gr.Textbox(label="Caption to paste into TikTok", lines=3)
-    btn.click(make_edit, [files, overlay, hook, tag3, tag4, variation], [video, status, caption])
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     demo.launch(share=True)
