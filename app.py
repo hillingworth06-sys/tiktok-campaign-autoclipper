@@ -81,19 +81,36 @@ def num(v):
         return None
 
 
+def get_rules_text(t):
+    t = (t or '').strip()
+    if not t.startswith('http') or ' ' in t:
+        return t
+    url = t
+    m = re.search(r'docs.google.com/document/d/([A-Za-z0-9_-]+)', t)
+    if m:
+        url = 'https://docs.google.com/document/d/%s/export?format=txt' % m.group(1)
+    r = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=30)
+    r.raise_for_status()
+    html = r.text
+    html = re.sub(r'<script.*?</script>', ' ', html, flags=re.S | re.I)
+    html = re.sub(r'<style.*?</style>', ' ', html, flags=re.S | re.I)
+    html = re.sub(r'<[^>]+>', ' ', html)
+    return ' '.join(html.split())[:20000]
+
+
 def read_rules(key, model, text):
     base = {'min_seconds': None, 'max_seconds': None, 'required_hashtags_in_order': [], 'max_hashtags': None, 'disclosure_text': None, 'complete_sentences_required': False, 'original_audio_required': False, 'language': None, 'banned': [], 'summary': []}
     if not key or not (text or '').strip():
         return base, 'No Gemini key or rules text, so the slider values are used.'
     try:
-        data = gemini_json(key.strip(), model.strip(), RULE_PROMPT + text)
+        data = gemini_json(key.strip(), model.strip(), RULE_PROMPT + get_rules_text(text))
         if isinstance(data, list) and data:
             data = data[0]
         if isinstance(data, dict):
             base.update({k: v for k, v in data.items() if k in base and v is not None})
         return base, 'Rules read by Gemini.'
     except Exception as e:
-        return base, 'Gemini failed (%s), so the slider values are used.' % str(e)[:150]
+        return base, 'Could not read the rules (%s), so the slider values are used.' % str(e)[:150]
 
 
 def analyse_ref(path):
@@ -235,8 +252,8 @@ def run(files, refs, rules_text, key, model, topic, caption_in, min_s, max_s, ho
 
 
 with gr.Blocks(title='Clipper') as demo:
-    gr.Markdown('# Clipper' + chr(10) + 'Paste the rules, add your clips, get compliant vertical edits. Works for any topic.')
-    rules_text = gr.Textbox(label='1. Paste the campaign rules', lines=8)
+    gr.Markdown('# Clipper' + chr(10) + 'Paste the rules or the campaign link, add your clips, get compliant vertical edits. Works for any topic.')
+    rules_text = gr.Textbox(label='1. Paste the campaign rules, or the campaign / Google Doc link', lines=8)
     key = gr.Textbox(label='Gemini API key (typed here, never saved)', type='password')
     files = gr.File(label='2. Your source clips', file_count='multiple', file_types=['video'], type='filepath')
     refs = gr.File(label='3. Reference videos (screen recordings of top TikToks, optional)', file_count='multiple', file_types=['video'], type='filepath')
